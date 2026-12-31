@@ -1,4 +1,5 @@
 use super::channels_subscriber::ChannelsSubscriber;
+use super::interface_stats::InterfaceStats;
 use crate::byte_utils::*;
 use crate::common::*;
 use crate::media_clock::MediaClock;
@@ -41,6 +42,7 @@ struct Multicaster<'s> {
   channels_subscriber: Option<Arc<ChannelsSubscriber>>,
   get_peaks: PeaksCallback,
   had_clock: bool,
+  interface_stats: InterfaceStats,
 }
 
 impl<'s> Multicaster<'s> {
@@ -76,6 +78,7 @@ impl<'s> Multicaster<'s> {
       channels_subscriber: None,
       get_peaks,
       had_clock: false,
+      interface_stats: InterfaceStats::new(self_info.ip_address),
     };
     write_str_to_buffer(&mut r.vendor, 0, 8, &self_info.vendor_string);
     return r;
@@ -143,7 +146,7 @@ impl<'s> Multicaster<'s> {
     write_str_to_buffer(&mut content, 0x2c, 16, &self.self_info.manufacturer);
     write_str_to_buffer(&mut content, 0xac, 16, &self.self_info.model_name);
     // product version:
-    //content[0x12c..0x130].copy_from_slice(&self.product_version_bytes);
+    content[0x12c..0x130].copy_from_slice(&self.product_version_bytes);
 
     // firmware version:
     content[0x1c..0x20].copy_from_slice(&self.product_version_bytes);
@@ -190,12 +193,23 @@ impl<'s> Multicaster<'s> {
       bytes.write_i32(freq_offset);
       trace!("freq offset {freq_offset}/1000 ppm");
 
-      /* bytes.write_bytes(&[
-        0x00, 0x24, 0x80, 0x00,
-        0x00, 0x04, 0x00, 0x04, H(ctr), L(ctr), 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
-        /* TX Bps, 4B: */ 0x00, 0x00, 0x01, 0xde, /* RX Bps, 4B: */ 0x00, 0x07, 0xdf, 0x17,
-        /* TX errors, 4B: */ 0x00, 0x00, 0x00, 0x02, /* RX errors, 4B: */ 0x00, 0x00, 0x00, 0x07,
-      ]); // network statistics */
+      // network statistics:
+      if let Some(traffic) = self.interface_stats.poll() {
+        bytes.write_u16(36); // length of this part
+        bytes.write_u16(0x8000); // type
+        bytes.write_u16(4);
+        bytes.write_u16(4);
+        bytes.write_u16(ctr);
+        bytes.write_u16(0);
+        bytes.write_u16(16);
+        bytes.write_u16(0);
+        bytes.write_u16(1); // number of interfaces
+        bytes.write_u16(16); // length of a single interface's data
+        bytes.write_u32(traffic.tx_bytes_per_second);
+        bytes.write_u32(traffic.rx_bytes_per_second);
+        bytes.write_u32(traffic.tx_errors);
+        bytes.write_u32(traffic.rx_errors);
+      }
 
       let (rx_peaks, tx_peaks) = (self.get_peaks)();
       let total_peaks = rx_peaks.len() + tx_peaks.len();
@@ -337,7 +351,11 @@ impl<'s> Multicaster<'s> {
       bytes.write_u16(0);
       bytes.write_bytes(&mc);
       bytes.write_bytes(&mc);
-      bytes.write_bytes(&[0u8; 76]);
+      bytes.write_u16(1); // number of PTP ports
+      bytes.write_u16(0);
+      bytes.write_u16(9); // port state: follower. Statime writes the file read above when it starts following a leader.
+      bytes.write_u16(0);
+      bytes.write_bytes(&[0u8; 68]);
       self
         .send(
           self.device_info_destination,

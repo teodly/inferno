@@ -33,6 +33,7 @@ pub(crate) mod mdns_server;
 pub(crate) mod channels_subscriber;
 pub(crate) mod flows_rx;
 pub(crate) mod flows_tx;
+mod interface_stats;
 mod peaks;
 pub(crate) mod samples_collector;
 pub(crate) mod samples_utils;

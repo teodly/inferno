@@ -1,3 +1,4 @@
+pub mod device_settings;
 pub mod flows_control;
 pub mod mcast;
 pub mod proto_arc;

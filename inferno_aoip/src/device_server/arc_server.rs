@@ -10,6 +10,7 @@ use super::flows_tx::{FlowsTransmitter, MAX_CHANNELS_IN_FLOW, MAX_FLOWS as MAX_T
 use super::mdns_server::DeviceMDNSResponder;
 use crate::device_info::DeviceInfo;
 use crate::net_utils::UdpSocketWrapper;
+use crate::protocol::device_settings;
 use crate::protocol::mcast::make_channel_change_notification;
 use crate::protocol::mcast::MulticastMessage;
 use crate::protocol::proto_arc::*;
@@ -612,27 +613,18 @@ pub async fn run_server(
           conn.respond_with_code(code, &response).await;
         }
 
-        0x1100 => {
-          // used by DC
-          // received unknown opcode1 0x1100, content 00130201820482050210021182188219830183028306031003110303802100f08060002200630064
-          // whole packet: "272900320e621100000000130201820482050210021182188219830183028306031003110303802100f08060002200630064"
-
-          // ???
-          // looks like something dependent on active connections
-          let content = [0u8; 110];
-          // XXX: not necessary
-          /* let content = [
-            0x12, 0x12, 0x02, 0x01, 0x00, 0x01, 0x82, 0x04, 0x00, 0x54, 0x82, 0x05, 0x00, 0x58,
-            0x02, 0x10, 0x00, 0x10, 0x02, 0x11, 0x00, 0x10, 0x00, 0x00, 0x82, 0x18, 0x00, 0x00,
-            0x82, 0x19, 0x83, 0x01, 0x00, 0x5c, 0x83, 0x02, 0x00, 0x60, 0x83, 0x06, 0x00, 0x64,
-            0x03, 0x10, 0x00, 0x10, 0x03, 0x11, 0x00, 0x10, 0x03, 0x03, 0x00, 0x02, 0x80, 0x21,
-            0x00, 0x68, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x80, 0x60, 0x00, 0x22, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x63, /* 1000000: */ 0x00, 0x0f, 0x42, 0x40, 0x00, 0x0f, 0x42,
-            0x40, 0x00, 0x0f, 0x42, 0x40, 0x01, 0x35, 0xf1, 0xb4, 0x00, 0x0f, 0x42, 0x40, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00,
-          ]; */
-          conn.respond(&content).await;
+        device_settings::OPCODE => {
+          // used by DC, it asks for specific settings
+          let latency_ns = self_info.latency_ns.min(u32::MAX as usize) as u32;
+          let response = device_settings::make_response(
+            request.content(),
+            &[
+              (device_settings::SAMPLE_RATE, self_info.sample_rate),
+              (device_settings::CONFIGURED_LATENCY_NS, latency_ns),
+              (device_settings::ACTIVE_LATENCY_NS, latency_ns),
+            ],
+          );
+          conn.respond(&response).await;
         }
         0x1102 => {
           // identical for all low channels count devices
