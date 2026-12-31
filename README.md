@@ -229,6 +229,7 @@ Configuration can be set via:
 ## Settings
 All settings have default values. In a simple setup you should be able to start without specifying any parameters.
 * `BIND_IP` - which local IP to bind to. Specifying it may be necessary if you have multiple network interfaces. Alternatively, network interface name may be specified, in that case the first address belonging to the interface will be used.
+* `BIND_IP_SECONDARY` - local IP or name of the network interface connected to the secondary network. If specified, [redundancy](#redundancy) is enabled.
 * `DEVICE_ID` - 16 hexadecimal digits (8 bytes) used as a device ID. Dante devices usually use MAC address padded with zeros. Inferno uses `0000<IP address>0000` by default. Device ID is the storage key when saving state.
 * `NAME` - name of advertised device. If unspecified, name based on app name and IP address will be generated. May be removed in future versions when it becomes settable from DC and so stored in a configuration file.
 * `SAMPLE_RATE` - sample rate this device will operate on
@@ -239,6 +240,16 @@ All settings have default values. In a simple setup you should be able to start 
 * `RX_LATENCY_NS` - receive latency in nanoseconds, i.e. how much time to wait for media packets, relatively to PTP media clock. Equivalent to latency setting in Dante Controller. Defaults to 10ms. May be removed in future versions when it becomes settable from DC and so stored in a configuration file.
 * `TX_LATENCY_NS` - transmit latency in nanoseconds, i.e. receive latency that this device will demand from devices receiving from us. Equivalent to latency setting in Dante Virtual Soundcard. Defaults to 10ms.
 * `CLOCK_PATH` - path to either [usrvclock](https://gitlab.com/lumifaza/usrvclock) socket, or PTP device. If the latter, make sure [you are allowed](https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/78642cc53bd84c2ad529f2175cc50a658d1e52c0/src/daemon/90-pipewire-aes67-ptp.rules) to read it. Also, write permissions are required if you want to see actual frequency offset in DC. (the clock is never adjusted from within Inferno, but the syscall to read the frequency requires write access)
+
+
+# Redundancy
+
+If the computer has 2 network interfaces, connected to separate primary & secondary networks, set `BIND_IP` to the primary one and `BIND_IP_SECONDARY` to the secondary one. The device is then visible in both networks. Unicast flows to and from other redundant devices use both of them at once, so audio isn't interrupted when one of the networks fails.
+
+* Devices which aren't redundant are connected using a single network, as usual.
+* Multicast flows use only the primary network.
+* The media clock comes from the PTP daemon (Statime), Inferno doesn't choose the network for it.
+* If the secondary interface has no IP address when Inferno starts, an error is logged and only the primary network is used until restart.
 
 
 # Audio stability tips
@@ -361,7 +372,7 @@ At this point, Inferno will roughly become alternative to Dante Virtual Soundcar
 * installer script, with cross compilation support
 * more refactoring of network packets serializers & deserializers to make more code reusable in upcoming controller app (because DC is bloated closed source and bad UX)
 * AES67
-* primary & secondary network support, for dual-NIC computers
+* [redundancy](#redundancy): multicast flows in the secondary network, using the clock from the secondary network when the primary fails
 * API: number of channels changeable without device server restart (useful for Dante Via-like operation where transmitters & receivers can be added and removed dynamically)
   * not really necessary to replicate functionality of Via, as now multiple Inferno instances on a single IP address are supported
 * `grep -r TODO inferno_aoip/src`

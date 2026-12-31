@@ -30,6 +30,16 @@ use tokio::sync::broadcast::Receiver as BroadcastReceiver;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{watch, Mutex};
 
+fn write_socket_descriptor(bytes: &mut ByteBuffer, ip: Ipv4Addr, port: u16) -> u16 {
+  let offset = bytes.get_wpos().try_into().unwrap();
+  bytes.write_bytes(
+    DestinationSocketDescriptor { unknown1_8002: 0x8002, port, addr: ip.octets() }
+      .binary_serialize_to_array(binary_serde::Endianness::Big)
+      .as_slice(),
+  );
+  offset
+}
+
 pub async fn run_server(
   self_info: Arc<DeviceInfo>,
   state_storage: Arc<StateStorage>,
@@ -42,7 +52,13 @@ pub async fn run_server(
 ) {
   let mut subscriber = None;
   let mut saved_channels = SavedChannelsSettings::load(state_storage, self_info.clone());
-  let server = UdpSocketWrapper::new(Some(self_info.ip_address), self_info.arc_port, shutdown).await;
+  let server = UdpSocketWrapper::new(
+    Some(self_info.ip_address),
+    self_info.secondary_ip(),
+    self_info.arc_port,
+    shutdown,
+  )
+  .await;
   let mut conn = req_resp::Connection::new(server);
   let mut recv_buff = net_utils::ReceiveBuffer::new();
   while conn.should_work() {
@@ -345,6 +361,9 @@ pub async fn run_server(
                   .binary_serialize_to_array(binary_serde::Endianness::Big)
                   .as_slice(),
                 );
+                let secondary_socket_descriptor_offset = flow_info
+                  .secondary_dst
+                  .map(|dst| write_socket_descriptor(bytes, *dst.ip(), dst.port()));
 
                 let names_descriptor_offset = bytes.get_wpos().try_into().unwrap();
                 bytes.write_bytes(
@@ -369,13 +388,17 @@ pub async fn run_server(
                     sample_rate: self_info.sample_rate,
                     unknown1_0: 0,
                     bits_per_sample: self_info.bits_per_sample.into(),
-                    unknown2_1: 1,
+                    destinations_count: if flow_info.secondary_dst.is_some() { 2 } else { 1 },
                     channels_count: flow_info.local_channel_indices.len().try_into().unwrap(),
                     receiver_socket_descriptor_offset,
                   }
                   .binary_serialize_to_array(binary_serde::Endianness::Big)
                   .as_slice(),
                 );
+
+                if let Some(offset) = secondary_socket_descriptor_offset {
+                  bytes.write_u16(offset);
+                }
 
                 for ch in &flow_info.local_channel_indices {
                   bytes.write_u16(ch.map(|i| i + 1).unwrap_or(0).try_into().unwrap());
@@ -534,6 +557,10 @@ pub async fn run_server(
                     .binary_serialize_to_array(binary_serde::Endianness::Big)
                     .as_slice(),
                   );
+                  let secondary_socket_descriptor_offset = flow_info
+                    .secondary_rx_port
+                    .zip(self_info.secondary_ip())
+                    .map(|(port, ip)| write_socket_descriptor(bytes, ip, port));
 
                   let descriptor2_offset = bytes.get_wpos().try_into().unwrap();
                   bytes.write_bytes(
@@ -585,7 +612,11 @@ pub async fn run_server(
                       sample_rate: self_info.sample_rate,
                       unknown2_0: 0,
                       bits_per_sample: self_info.bits_per_sample.into(),
-                      unknown3_1: 1,
+                      destinations_count: if secondary_socket_descriptor_offset.is_some() {
+                        2
+                      } else {
+                        1
+                      },
                       channels_count: flow_info.channels_map.len().try_into().unwrap(),
                       words_per_bitmask: words_per_bitmask.try_into().unwrap(),
                       receiver_socket_descriptor_offset,
@@ -593,6 +624,9 @@ pub async fn run_server(
                     .binary_serialize_to_array(binary_serde::Endianness::Big)
                     .as_slice(),
                   );
+                  if let Some(offset) = secondary_socket_descriptor_offset {
+                    bytes.write_u16(offset);
+                  }
                   for pos in bitmask_offsets {
                     bytes.write_u16(pos.try_into().unwrap());
                   }

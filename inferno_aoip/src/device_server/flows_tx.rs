@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::num::Wrapping;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, RwLock};
@@ -24,7 +24,7 @@ use crate::util::thread::run_future_in_new_thread;
 use crate::{
   common::Sample,
   media_clock::{ClockOverlay, MediaClock},
-  net_utils::MTU,
+  net_utils::{create_redundant_udp_socket, MTU},
   protocol::flows_control::FlowHandle,
 };
 use crate::{common::*, device_info::DeviceInfo};
@@ -46,8 +46,65 @@ const CLOCK_OFFSET_NS: ClockDiff = -500_000;
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
 
-struct Flow {
+/// how many packets must be sent without errors to consider the destination reachable again
+const PACKETS_TO_RECOVER: u32 = 10000;
+
+#[derive(Debug)]
+struct FlowSocket {
   socket: UdpSocket,
+  dst: SocketAddr,
+  connected: bool,
+  /// `None` if sending works, number of successfully sent packets since the last error otherwise
+  sent_since_error: Option<u32>,
+}
+
+impl FlowSocket {
+  fn new(local_ip: Ipv4Addr, dst: SocketAddr, redundant: bool) -> std::io::Result<Self> {
+    let socket = if redundant {
+      create_redundant_udp_socket(local_ip)?
+    } else {
+      UdpSocket::bind(SocketAddr::new(IpAddr::V4(local_ip), 0))?
+    };
+    // Connecting fails when the network is down. In that case the destination is specified for each packet,
+    // so the socket will start working when the network comes back.
+    let connected = match socket.connect(dst) {
+      Ok(()) => true,
+      Err(e) => {
+        warn!("unable to connect to {dst}: {e:?}");
+        false
+      }
+    };
+    socket.set_nonblocking(true)?;
+    Ok(Self { socket, dst, connected, sent_since_error: None })
+  }
+  fn send(&mut self, packet: &[u8]) -> bool {
+    let result =
+      if self.connected { self.socket.send(packet) } else { self.socket.send_to(packet, self.dst) };
+    let ok = matches!(result, Ok(written) if written == packet.len());
+    if !ok {
+      if self.sent_since_error.is_none() {
+        warn!("sending {} bytes to {} failed: {result:?}", packet.len(), self.dst);
+      }
+      self.sent_since_error = Some(0);
+    } else if let Some(count) = &mut self.sent_since_error {
+      // when destination is unreachable, only some of the packets return errors
+      *count += 1;
+      if *count >= PACKETS_TO_RECOVER {
+        info!("sending to {} works again", self.dst);
+        self.sent_since_error = None;
+      }
+    }
+    ok
+  }
+  fn received_keepalive(&self, buffer: &mut [u8]) -> bool {
+    matches!(self.socket.recv_from(buffer), Ok((_, src)) if src == self.dst)
+  }
+}
+
+struct Flow {
+  socket: FlowSocket,
+  /// present in redundant flows, receives a copy of each packet
+  secondary_socket: Option<FlowSocket>,
   channel_indices: Vec<Option<usize>>,
   next_ts: LongClock,
   fpp: usize,
@@ -57,6 +114,19 @@ struct Flow {
 }
 
 impl Flow {
+  /// Returns true if at least one of the destinations was reachable
+  fn send(&mut self, packet: &[u8]) -> bool {
+    let sent = self.socket.send(packet);
+    let sent_to_secondary = self.secondary_socket.as_mut().map(|s| s.send(packet)).unwrap_or(false);
+    sent || sent_to_secondary
+  }
+  /// The flow must be kept as long as at least one of the networks works
+  fn received_keepalive(&self, buffer: &mut [u8]) -> bool {
+    let received = self.socket.received_keepalive(buffer);
+    let received_by_secondary =
+      self.secondary_socket.as_ref().map(|s| s.received_keepalive(buffer)).unwrap_or(false);
+    received || received_by_secondary
+  }
   fn bootstrap_next_ts(&mut self, now: LongClock) {
     let remainder = now % (self.fpp as LongClock);
     self.next_ts = now.wrapping_add(self.fpp as LongClock - remainder);
@@ -74,7 +144,8 @@ enum Command {
   Shutdown,
   AddFlow {
     index: usize,
-    socket: UdpSocket,
+    socket: FlowSocket,
+    secondary_socket: Option<FlowSocket>,
     channel_indices: Vec<Option<usize>>,
     fpp: usize,
     bytes_per_sample: usize,
@@ -196,14 +267,8 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           }
         }
         let to_send = 9 + stride * flow.fpp;
-        if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
-          if written == to_send {
-            flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
-          } else {
-            warn!("written {written}, should have {to_send}");
-          }
-        } else {
-          warn!("send returned error");
+        if flow.send(&pbuff[0..to_send]) {
+          flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
         }
         iterations += 1;
         if (iterations % 16) == 0 {
@@ -218,11 +283,11 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         }
       }
       if process_events && flow.expires.is_some() {
-        if let Ok(_) = flow.socket.recv(&mut pbuff) {
+        if flow.received_keepalive(&mut pbuff) {
           flow.keep_alive(now as Clock, sample_rate);
         } else if wrapped_diff(flow.expires.unwrap(), now as Clock) < 0 {
           flow.expired.store(true, Ordering::Release);
-          info!("flow dst {:?} expired (no keepalives received)", flow.socket.peer_addr().ok());
+          info!("flow dst {:?} expired (no keepalives received)", flow.socket.dst);
         }
       }
     }
@@ -381,6 +446,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         Command::AddFlow {
           index,
           socket,
+          secondary_socket,
           channel_indices,
           fpp,
           bytes_per_sample,
@@ -389,6 +455,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         } => {
           let mut flow = Flow {
             socket,
+            secondary_socket,
             channel_indices,
             next_ts: 0,
             fpp,
@@ -441,6 +508,8 @@ pub struct FlowInfo {
   pub rx_flow_name: Option<String>,
   pub dst_addr: Ipv4Addr,
   pub dst_port: u16,
+  /// second destination in redundant flows
+  pub secondary_dst: Option<SocketAddrV4>,
   pub local_channel_indices: Vec<Option<usize>>,
 }
 
@@ -588,16 +657,23 @@ impl FlowsTransmitter {
           expired: Arc::new(AtomicBool::new(is_multicast)),
         };
 
-        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(self.self_info.ip_address), 0))?;
-        socket.connect(dst_addr)?;
-        socket.set_nonblocking(true)?;
-        //socket.set_read_timeout(Some(Duration::from_micros(1)))?;
+        let secondary_socket = match (flow_info.secondary_dst, self.self_info.secondary_ip()) {
+          (Some(dst), Some(local_ip)) => Some(FlowSocket::new(local_ip, dst.into(), true)?),
+          _ => None,
+        };
+        let local_ip = if is_multicast || secondary_socket.is_some() {
+          self.self_info.ip_address
+        } else {
+          self.self_info.local_ip_towards(flow_info.dst_addr)
+        };
+        let socket = FlowSocket::new(local_ip, dst_addr, secondary_socket.is_some())?;
 
         self
           .commands_sender
           .send(Command::AddFlow {
             index: flow_index as usize,
             socket,
+            secondary_socket,
             channel_indices: channel_indices.clone(),
             fpp,
             bytes_per_sample,

@@ -141,6 +141,7 @@ impl TransmitMulticasts {
           rx_flow_name: None,
           dst_addr,
           dst_port,
+          secondary_dst: None,
           local_channel_indices: channel_indices.clone(),
         };
         tx.add_flow(
@@ -241,6 +242,7 @@ impl TransmitMulticasts {
                   rx_flow_name: None,
                   dst_addr,
                   dst_port,
+                  secondary_dst: None,
                   local_channel_indices: channel_indices.clone(),
                 };
                 flows_tx

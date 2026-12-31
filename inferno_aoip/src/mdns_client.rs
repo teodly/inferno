@@ -4,11 +4,16 @@ use std::{
   error::Error,
   io,
   net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+  pin::pin,
   str::{self},
   sync::Arc,
   time::Duration,
 };
 
+use futures::{
+  future::{select, Either},
+  FutureExt,
+};
 use searchfire::{
   discovery::DiscoveryBuilder,
   dns::{
@@ -55,6 +60,8 @@ pub struct AdvertisedChannel {
   /// maximum Frames Per Packet supported by transmitter (Frame = single samples of all channels)
   pub fpp_max: u16,
   pub min_rx_latency_ns: usize,
+  /// transmitter accepts flow requests with destinations in both primary and secondary network
+  pub redundant: bool,
   pub multicast: Option<PointerToMulticast>,
 }
 
@@ -78,18 +85,26 @@ impl MdnsClient {
   }
   async fn do_single_query(
     &self,
+    listen_ip: Ipv4Addr,
     types: &[RecordType],
     fqdn: &Name,
     timeout: Duration,
   ) -> Result<DnsResponse, Box<dyn Error>> {
     DiscoveryBuilder::new()
-      .interface_v4(TargetInterface::Specific(self.listen_ip))
+      .interface_v4(TargetInterface::Specific(listen_ip))
       .loopback()
       .build(IpVersion::V4)
       .map_err(|e| Box::new(e))?
       .single_query(types, fqdn, timeout, |origin_addr, response| {
+        if let (Some(_), std::net::IpAddr::V4(addr)) = (&self.self_info.secondary, origin_addr.ip()) {
+          // socket bound to 0.0.0.0 receives multicasts from all networks joined by any process
+          if self.self_info.local_ip_towards(addr) != listen_ip {
+            debug!("ignoring response from {addr}, it's in the other network than {listen_ip}");
+            return false;
+          }
+        }
         let is_local = match origin_addr.ip() {
-          std::net::IpAddr::V4(addr) => addr.is_loopback() || addr == self.listen_ip,
+          std::net::IpAddr::V4(addr) => addr.is_loopback() || addr == listen_ip,
           _ => false,
         };
         if is_local {
@@ -125,7 +140,7 @@ impl MdnsClient {
     timeout: Duration,
   ) -> Result<bool, Box<dyn Error>> {
     let fqdn = Name::from_labels(fqdn_parts.iter().map(|&s| s.as_bytes())).map_err(|e| Box::new(e))?;
-    match self.do_single_query(&[RecordType::A], &fqdn, timeout).await {
+    match self.do_single_query(self.listen_ip, &[RecordType::A], &fqdn, timeout).await {
       Ok(response) => {
         for record in response.answers() {
           if record.name().to_lowercase() == fqdn.to_lowercase() {
@@ -160,11 +175,36 @@ impl MdnsClient {
     self.a_record_exists(&name).await
   }
 
+  /// Resolve a service in the primary network, or in the secondary one if it isn't available in the primary
   pub async fn query(&self, fqdn_parts: &[&str]) -> Result<AdvertisedService, Box<dyn Error>> {
-    debug!("resolving {fqdn_parts:?}");
+    let secondary_ip = match self.self_info.secondary_ip() {
+      Some(ip) => ip,
+      None => return self.query_in_network(self.listen_ip, fqdn_parts).await,
+    };
+    // Ask in both networks at once, so that a failure of the primary network doesn't double the waiting time
+    let in_primary =
+      self.query_in_network(self.listen_ip, fqdn_parts).map(|r| r.map_err(|e| e.to_string()));
+    let in_secondary =
+      self.query_in_network(secondary_ip, fqdn_parts).map(|r| r.map_err(|e| e.to_string()));
+    match select(pin!(in_primary), pin!(in_secondary)).await {
+      Either::Left((Ok(service), _)) => Ok(service),
+      Either::Left((Err(_), in_secondary)) => in_secondary.await.map_err(|e| e.into()),
+      Either::Right((secondary_result, in_primary)) => {
+        in_primary.await.or(secondary_result).map_err(|e| e.into())
+      }
+    }
+  }
+
+  async fn query_in_network(
+    &self,
+    listen_ip: Ipv4Addr,
+    fqdn_parts: &[&str],
+  ) -> Result<AdvertisedService, Box<dyn Error>> {
+    debug!("resolving {fqdn_parts:?} using {listen_ip}");
     let fqdn = Name::from_labels(fqdn_parts.iter().map(|&s| s.as_bytes())).map_err(|e| Box::new(e))?;
-    let response =
-      self.do_single_query(&[RecordType::SRV, RecordType::TXT], &fqdn, Duration::from_secs(3)).await?;
+    let response = self
+      .do_single_query(listen_ip, &[RecordType::SRV, RecordType::TXT], &fqdn, Duration::from_secs(3))
+      .await?;
     let mut target = None;
     let mut properties = BTreeMap::new();
     for record in response.answers() {
@@ -200,7 +240,8 @@ impl MdnsClient {
       }
       // if at this point we haven't returned from this method,
       // it means that additional A record wasn't contained in the response
-      let a_response = self.do_single_query(&[RecordType::A], &name, Duration::from_secs(3)).await?;
+      let a_response =
+        self.do_single_query(listen_ip, &[RecordType::A], &name, Duration::from_secs(3)).await?;
       for record in a_response.answers() {
         if record.name().to_lowercase() != name.to_lowercase() {
           continue;
@@ -286,6 +327,7 @@ impl MdnsClient {
       fpp_min: fpp2.parse()?,
       fpp_max: fpp1.parse()?,
       min_rx_latency_ns: parse_int("latency_ns")?,
+      redundant: result.properties.contains_key("nred") && parse_int("nred")? > 0,
       multicast,
     });
   }

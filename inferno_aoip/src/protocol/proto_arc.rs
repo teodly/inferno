@@ -194,7 +194,7 @@ pub mod query_tx_flows {
     pub sample_rate: u32,
     pub unknown1_0: u16,
     pub bits_per_sample: u16,
-    pub unknown2_1: u16,
+    pub destinations_count: u16, // 2 in redundant flows, offset of the second socket descriptor follows the first
     pub channels_count: u16,
     pub receiver_socket_descriptor_offset: u16,
   }
@@ -254,7 +254,7 @@ pub mod query_rx_flows {
     pub sample_rate: u32,
     pub unknown2_0: u16,
     pub bits_per_sample: u16,
-    pub unknown3_1: u16,
+    pub destinations_count: u16, // 2 in redundant flows, offset of the second socket descriptor follows the first
     pub channels_count: u16,
     pub words_per_bitmask: u16,
     pub receiver_socket_descriptor_offset: u16,
@@ -479,6 +479,7 @@ mod tests {
       gateway: std::net::Ipv4Addr::new(192, 168, 1, 1),
       mac_address: netdev::mac::MacAddr::from_hex_format("00:11:22:33:44:55"),
       link_speed: 1000,
+      secondary: None,
       board_name: "TestBoard".to_string(),
       manufacturer: "TestMfg".to_string(),
       model_name: "TestModel".to_string(),
@@ -588,7 +589,7 @@ mod tests {
       sample_rate: 48000,
       unknown1_0: 0,
       bits_per_sample: 24,
-      unknown2_1: 1,
+      destinations_count: 1,
       channels_count: 2,
       receiver_socket_descriptor_offset: 100,
     };
