@@ -26,6 +26,11 @@ pub const MAX_FLOWS: usize = 32;
 const WAKE_TOKEN: mio::Token = mio::Token(MAX_FLOWS);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
 pub const CLOSING_SAMPLES_INTERVAL: Duration = Duration::from_millis(1);
+/// tokens of secondary sockets are shifted by this number
+const SECONDARY_TOKENS_START: usize = MAX_FLOWS + 1;
+/// Must be long enough to cover the difference of delays between the networks.
+/// It isn't critical because writing the same samples twice is harmless, just wasteful.
+const DEDUPLICATED_PACKETS: usize = 64;
 const KEEPALIVE_CONTENT: [u8; 2] = [0x13, 0x37];
 
 const SILENCE_BURST_LEN: usize = 64;
@@ -39,10 +44,57 @@ struct Channel<P: ProxyToSamplesBuffer> {
   latency_samples: usize,
 }
 
-struct SocketData<P: ProxyToSamplesBuffer> {
+/// Remembers timestamps of recent packets, to recognize copies received from the other network
+struct Deduplicator {
+  recent: [Option<Clock>; DEDUPLICATED_PACKETS],
+  position: usize,
+}
+
+impl Deduplicator {
+  fn new() -> Self {
+    Self { recent: [None; DEDUPLICATED_PACKETS], position: 0 }
+  }
+  fn is_duplicate(&mut self, timestamp: Clock) -> bool {
+    if self.recent.contains(&Some(timestamp)) {
+      return true;
+    }
+    self.recent[self.position] = Some(timestamp);
+    self.position = (self.position + 1) % self.recent.len();
+    false
+  }
+}
+
+struct MediaSocket {
   socket: UdpSocket,
-  send_keepalives: bool,
   last_source: Option<SocketAddr>,
+  keepalives_failing: bool,
+}
+
+impl MediaSocket {
+  fn new(socket: UdpSocket) -> Self {
+    Self { socket, last_source: None, keepalives_failing: false }
+  }
+  fn send_keepalive(&mut self) {
+    if let Some(src) = self.last_source {
+      if let Err(e) = self.socket.send_to(&KEEPALIVE_CONTENT, src) {
+        if !self.keepalives_failing {
+          error!("failed to send keepalive to {src:?}: {e:?}");
+        }
+        self.keepalives_failing = true;
+      } else {
+        trace!("sent keepalive");
+        self.keepalives_failing = false;
+      }
+    }
+  }
+}
+
+struct SocketData<P: ProxyToSamplesBuffer> {
+  primary: MediaSocket,
+  /// present in redundant flows, receives copies of the same packets
+  secondary: Option<MediaSocket>,
+  deduplicator: Deduplicator,
+  send_keepalives: bool,
   last_packet_time: Arc<AtomicUsize>, // timebase: seconds since ref_instant
   bytes_per_sample: usize,
   latency_samples: usize,
@@ -95,15 +147,22 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
   #[inline(always)]
   fn receive(
     sd: &mut SocketData<P>,
+    from_secondary: bool,
     sample_rate: u32,
     clock: &mut MediaClock,
     ref_instant: Instant,
     write: bool,
   ) -> Command<P> {
     let mut buf = [0; MTU];
+    let redundant = sd.secondary.is_some();
+    let media_socket = match &mut sd.secondary {
+      Some(secondary) if from_secondary => secondary,
+      _ => &mut sd.primary,
+    };
     loop {
-      match sd.socket.recv_from(&mut buf) {
+      match media_socket.socket.recv_from(&mut buf) {
         Ok((recv_size, src)) => {
+          media_socket.last_source = Some(src);
           if recv_size < 9 {
             error!("received corrupted (too small) packet on flow socket");
             return Command::NoOp;
@@ -113,6 +172,10 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
             .wrapping_add(u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize)
             as Clock;
           // TODO: add timestamp sanity checks with PTP clock
+
+          if redundant && sd.deduplicator.is_duplicate(timestamp) {
+            continue;
+          }
 
           // TODO: optimize, fetching the hardware clock so often is suboptimal
           // fetch it every n packets or use timestamped_socket and kernel-level timestamps instead
@@ -157,7 +220,6 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
             }
             //(sd.callback)(src, &buf[..recv_size]);
           }
-          sd.last_source = Some(src);
         }
         Err(e) => {
           if e.kind() != WouldBlock {
@@ -188,7 +250,7 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
       })
       .unwrap_or(CLOSING_SAMPLES_INTERVAL);
     let mut next_closing_samples = Instant::now() + closing_samples_interval;
-    let mut events = mio::Events::with_capacity(MAX_FLOWS + 1); // +1 because of waker, TODO: really necessary?
+    let mut events = mio::Events::with_capacity(2 * MAX_FLOWS + 1); // +1 because of waker, TODO: really necessary?
     let mut may_have_command = false;
     let mut start_timestamp = None;
 
@@ -244,12 +306,15 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
           if start_timestamp.is_some() {
             start_time_rx = None;
           }
-          let socket_index = event.token().0;
+          let token = event.token().0;
+          let from_secondary = token >= SECONDARY_TOKENS_START;
+          let socket_index = if from_secondary { token - SECONDARY_TOKENS_START } else { token };
           if let Some(socket_data) = &mut self.sockets[socket_index] {
             // always run receive to prevent network queue fill when waiting for start_time_rx
             // because network queue is harmful when working at realtime priority
             Self::receive(
               socket_data,
+              from_secondary,
               self.sample_rate,
               &mut self.clock,
               self.ref_instant,
@@ -274,14 +339,28 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
               self
                 .poll
                 .registry()
-                .register(&mut socket.socket, mio::Token(index), mio::Interest::READABLE)
+                .register(&mut socket.primary.socket, mio::Token(index), mio::Interest::READABLE)
                 .unwrap();
+              if let Some(secondary) = &mut socket.secondary {
+                self
+                  .poll
+                  .registry()
+                  .register(
+                    &mut secondary.socket,
+                    mio::Token(SECONDARY_TOKENS_START + index),
+                    mio::Interest::READABLE,
+                  )
+                  .unwrap();
+              }
               let previous = std::mem::replace(&mut self.sockets[index], Some(socket));
               debug_assert!(previous.is_none());
             }
             Command::RemoveSocket { index } => {
-              self.poll.registry().deregister(&mut self.sockets[index].as_mut().unwrap().socket).unwrap();
-              let socket = self.sockets[index].take().unwrap();
+              let mut socket = self.sockets[index].take().unwrap();
+              self.poll.registry().deregister(&mut socket.primary.socket).unwrap();
+              if let Some(secondary) = &mut socket.secondary {
+                self.poll.registry().deregister(&mut secondary.socket).unwrap();
+              }
               if cfg!(debug_assertions) {
                 let count: usize = socket
                   .channels
@@ -418,14 +497,11 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
       }
 
       if now >= next_keepalive {
-        if let Some(sd) = &self.sockets[keepalive_index] {
+        if let Some(sd) = &mut self.sockets[keepalive_index] {
           if sd.send_keepalives {
-            if let Some(src) = sd.last_source {
-              if let Err(e) = sd.socket.send_to(&KEEPALIVE_CONTENT, src) {
-                error!("failed to send keepalive to {src:?}: {e:?}");
-              } else {
-                trace!("sent keepalive");
-              }
+            sd.primary.send_keepalive();
+            if let Some(secondary) = &mut sd.secondary {
+              secondary.send_keepalive();
             }
           }
         }
@@ -446,6 +522,8 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
 #[derive(Debug)]
 pub struct FlowInfo {
   pub rx_port: u16,
+  /// present in redundant flows
+  pub secondary_rx_port: Option<u16>,
   pub channels_map: Vec<BoolVec>,
   pub latency_samples: u32,
   pub actual_latency_samples: Arc<AtomicI32>,
@@ -531,6 +609,7 @@ impl<P: ProxyToSamplesBuffer + Send + Sync + 'static> FlowsReceiver<P> {
     &self,
     local_index: usize,
     socket: UdpSocket,
+    secondary_socket: Option<UdpSocket>,
     send_keepalives: bool,
     bytes_per_sample: usize,
     channels_count: usize,
@@ -547,9 +626,11 @@ impl<P: ProxyToSamplesBuffer + Send + Sync + 'static> FlowsReceiver<P> {
       })
       .collect_vec();
     let port = socket.local_addr().unwrap().port();
+    let secondary_port = secondary_socket.as_ref().map(|socket| socket.local_addr().unwrap().port());
     let als: Arc<AtomicI32> = Arc::new(0.into());
     self.flows_info.write().unwrap()[local_index] = Some(FlowInfo {
       rx_port: port,
+      secondary_rx_port: secondary_port,
       channels_map: (0..channels_count).map(|_| boolvec![false; self.max_channels]).collect(),
       latency_samples: latency_samples.try_into().unwrap(),
       actual_latency_samples: als.clone(),
@@ -559,9 +640,10 @@ impl<P: ProxyToSamplesBuffer + Send + Sync + 'static> FlowsReceiver<P> {
       .send(Command::AddSocket {
         index: local_index,
         socket: SocketData {
-          socket,
+          primary: MediaSocket::new(socket),
+          secondary: secondary_socket.map(MediaSocket::new),
+          deduplicator: Deduplicator::new(),
           send_keepalives,
-          last_source: None,
           last_packet_time: last_packet_time_arc,
           bytes_per_sample,
           latency_samples,
@@ -623,5 +705,33 @@ impl<P: ProxyToSamplesBuffer + Send + Sync + 'static> FlowsReceiver<P> {
       .await
       .log_and_forget();
     self.waker.wake().log_and_forget();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn copies_are_recognized_regardless_of_order() {
+    let mut dedup = Deduplicator::new();
+    assert!(!dedup.is_duplicate(0));
+    assert!(!dedup.is_duplicate(16));
+    assert!(dedup.is_duplicate(0));
+    assert!(!dedup.is_duplicate(48));
+    assert!(!dedup.is_duplicate(32));
+    assert!(dedup.is_duplicate(16));
+    assert!(dedup.is_duplicate(32));
+    assert!(dedup.is_duplicate(48));
+  }
+
+  #[test]
+  fn old_timestamps_are_forgotten() {
+    let mut dedup = Deduplicator::new();
+    for i in 0..=DEDUPLICATED_PACKETS {
+      assert!(!dedup.is_duplicate(i as Clock * 16));
+    }
+    assert!(dedup.is_duplicate(16));
+    assert!(!dedup.is_duplicate(0));
   }
 }

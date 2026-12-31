@@ -1,6 +1,6 @@
 use super::samples_collector::SamplesCollector;
 use crate::media_clock::MediaClock;
-use crate::net_utils::{create_mio_udp_socket, MAX_PAYLOAD_BYTES};
+use crate::net_utils::{create_mio_udp_socket, create_redundant_udp_socket, MAX_PAYLOAD_BYTES};
 use crate::protocol::mcast::make_channel_change_notification;
 use crate::state_storage::StateStorage;
 use crate::{common::*, mdns_client::AdvertisedChannel, protocol::flows_control::FlowHandle};
@@ -18,11 +18,12 @@ use crate::ring_buffer::{
 use atomic::Atomic;
 use futures::{future::join_all, Future, FutureExt};
 use itertools::Itertools;
+use mio::net::UdpSocket;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::{
   collections::{BTreeMap, BTreeSet},
-  net::SocketAddr,
+  net::{IpAddr, SocketAddr, SocketAddrV4},
   pin::Pin,
   sync::{
     atomic::{AtomicUsize, Ordering},
@@ -452,7 +453,6 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
 
   pub async fn resolve_subscriptions(&mut self) -> bool {
     self.resolve_now = false;
-    let self_ip = self.self_info.ip_address;
 
     #[derive(Debug)]
     struct ChannelSourceUpdate {
@@ -835,6 +835,7 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
             .add_socket(
               flow_index,
               socket,
+              None,
               false,
               (advbundle.bits_per_sample as usize) / 8,
               advbundle.tx_channels_per_flow,
@@ -911,9 +912,33 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
           let control_client = self.control_client.clone();
           let subscription_info = self.subscriptions_info.clone();
           let sample_rate = self.self_info.sample_rate;
+          let (local_ip, secondary_local_ip) =
+            match self.self_info.secondary_ip().filter(|_| first.redundant) {
+              Some(secondary_ip) => (self.self_info.ip_address, Some(secondary_ip)),
+              None => match first.addr.ip() {
+                IpAddr::V4(remote_ip) => (self.self_info.local_ip_towards(remote_ip), None),
+                IpAddr::V6(_) => (self.self_info.ip_address, None),
+              },
+            };
 
           let future = async move {
-            let (socket, port) = match create_mio_udp_socket(self_ip) {
+            let create_sockets = || -> std::io::Result<_> {
+              let secondary_ip = match secondary_local_ip {
+                Some(ip) => ip,
+                None => {
+                  let (socket, port) = create_mio_udp_socket(local_ip)?;
+                  return Ok((socket, None, vec![SocketAddrV4::new(local_ip, port)]));
+                }
+              };
+              let primary = create_redundant_udp_socket(local_ip)?;
+              let secondary = create_redundant_udp_socket(secondary_ip)?;
+              let destinations = vec![
+                SocketAddrV4::new(local_ip, primary.local_addr()?.port()),
+                SocketAddrV4::new(secondary_ip, secondary.local_addr()?.port()),
+              ];
+              Ok((UdpSocket::from_std(primary), Some(UdpSocket::from_std(secondary)), destinations))
+            };
+            let (socket, secondary_socket, destinations) = match create_sockets() {
               Ok(v) => v,
               Err(e) => {
                 error!("flow receiver socket creation failed: {e:?}");
@@ -933,7 +958,7 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
                 first.bits_per_sample,
                 first.fpp_max.min(fpp_mtu_limit), // TODO fpp selection, here we use max for lowest overhead
                 &tx_channels,
-                port,
+                &destinations,
                 &flow_name,
               )
               .await
@@ -956,6 +981,7 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
               .add_socket(
                 flow_index,
                 socket,
+                secondary_socket,
                 true,
                 (first.bits_per_sample as usize) / 8,
                 tx_channels.len(),

@@ -6,13 +6,55 @@ use std::{
   sync::{Arc, RwLock},
 };
 
+use log::error;
 use netdev::mac::MacAddr;
 
-use crate::device_info::{Channel, DeviceInfo};
+use crate::device_info::{Channel, DeviceInfo, NetworkInterface};
 use crate::protocol::flows_control::PORT as FLOWS_CONTROL_PORT;
 use crate::protocol::mcast::INFO_REQUEST_PORT;
 use crate::protocol::proto_arc::PORT as ARC_PORT;
 use crate::protocol::proto_cmc::PORT as CMC_PORT;
+
+fn find_network_interface(interfaces: &[netdev::Interface], ip: Ipv4Addr) -> Option<NetworkInterface> {
+  interfaces.iter().find_map(|iface| {
+    let netmask = iface.ipv4.iter().find(|network| network.addr() == ip)?.netmask();
+    let speed = iface.transmit_speed.unwrap_or(0).max(iface.receive_speed.unwrap_or(0)) / 1_000_000;
+    let gateway = iface
+      .gateway
+      .iter()
+      .flat_map(|gws| gws.ipv4.iter())
+      .find(|gw| (gw.to_bits() & netmask.to_bits()) == (ip.to_bits() & netmask.to_bits()));
+    Some(NetworkInterface {
+      ip_address: ip,
+      netmask,
+      gateway: gateway.copied().unwrap_or(Ipv4Addr::UNSPECIFIED),
+      mac_address: iface.mac_addr.unwrap_or(MacAddr::zero()),
+      link_speed: speed.clamp(0, 10000).try_into().unwrap(),
+    })
+  })
+}
+
+/// Errors aren't fatal here because redundancy must not make the device less reliable:
+/// if the secondary network is unavailable, we can still work using the primary one.
+fn find_secondary_network(
+  interfaces: &[netdev::Interface],
+  primary_ip: Ipv4Addr,
+  setting: &str,
+) -> Option<NetworkInterface> {
+  let ip = setting.parse().ok().or_else(|| {
+    let iface = interfaces.iter().find(|iface| iface.name == setting)?;
+    Some(iface.ipv4.first()?.addr())
+  });
+  if ip == Some(primary_ip) {
+    error!("BIND_IP_SECONDARY is the same as the primary address, redundancy disabled");
+    return None;
+  }
+  let network = ip.and_then(|ip| find_network_interface(interfaces, ip));
+  if network.is_none() {
+    error!("BIND_IP_SECONDARY: no network interface with IPv4 address found for {setting}, redundancy disabled");
+  }
+  network
+}
 
 fn create_self_info(
   app_name: &str,
@@ -75,37 +117,17 @@ fn create_self_info(
     .map(|s| s.parse().expect("invalid SAMPLE_RATE, must be integer"))
     .unwrap_or(48000);
 
-  let mut netmask = Ipv4Addr::new(0, 0, 0, 0);
-  let mut gateway = Ipv4Addr::new(0, 0, 0, 0);
-  let mut mac_address = MacAddr::zero();
-  let mut speed = 0;
-  for iface in interfaces {
-    let mut our_iface = false;
-    for network in iface.ipv4 {
-      if network.addr() == my_ipv4 {
-        netmask = network.netmask();
-        our_iface = true;
-        break;
-      }
-    }
-    if our_iface {
-      speed =
-        [iface.transmit_speed.unwrap_or(0), iface.receive_speed.unwrap_or(0)].iter().max().unwrap_or(&0)
-          / 1_000_000;
-      if let Some(gws) = iface.gateway {
-        for gw in gws.ipv4 {
-          if (gw.to_bits() & netmask.to_bits()) == (my_ipv4.to_bits() & netmask.to_bits()) {
-            gateway = gw;
-            break;
-          }
-        }
-      }
-      if let Some(mac) = iface.mac_addr {
-        mac_address = mac;
-      }
-      break;
-    }
-  }
+  let primary = find_network_interface(&interfaces, my_ipv4).unwrap_or(NetworkInterface {
+    ip_address: my_ipv4,
+    netmask: Ipv4Addr::UNSPECIFIED,
+    gateway: Ipv4Addr::UNSPECIFIED,
+    mac_address: MacAddr::zero(),
+    link_speed: 0,
+  });
+  let secondary = settings
+    .get("BIND_IP_SECONDARY")
+    .filter(|setting| !setting.is_empty())
+    .and_then(|setting| find_secondary_network(&interfaces, my_ipv4, setting));
 
   let latency_ns = settings
     .get("RX_LATENCY_NS")
@@ -114,10 +136,11 @@ fn create_self_info(
 
   let mut result = DeviceInfo {
     ip_address: my_ipv4,
-    netmask,
-    gateway,
-    mac_address,
-    link_speed: speed.clamp(0, 10000).try_into().unwrap(),
+    netmask: primary.netmask,
+    gateway: primary.gateway,
+    mac_address: primary.mac_address,
+    link_speed: primary.link_speed,
+    secondary,
 
     board_name: "Inferno-AoIP".to_owned(),
     manufacturer: "Inferno-AoIP".to_owned(),

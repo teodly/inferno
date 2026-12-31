@@ -13,6 +13,16 @@ pub struct Channel {
 
 pub type DeviceId = [u8; 8];
 
+/// Network interface of the secondary network, for redundant operation
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetworkInterface {
+  pub ip_address: Ipv4Addr,
+  pub netmask: Ipv4Addr,
+  pub gateway: Ipv4Addr,
+  pub mac_address: MacAddr,
+  pub link_speed: u16,
+}
+
 #[derive(Clone)] // TODO: this shouldn't need to be clonable, fix the ALSA plugin
 pub struct DeviceInfo {
   pub ip_address: Ipv4Addr,
@@ -20,6 +30,8 @@ pub struct DeviceInfo {
   pub gateway: Ipv4Addr,
   pub mac_address: MacAddr,
   pub link_speed: u16,
+  /// `None` when the device uses only one network
+  pub secondary: Option<NetworkInterface>,
 
   pub board_name: String,
   pub manufacturer: String,
@@ -48,6 +60,26 @@ impl DeviceInfo {
   pub fn latency_samples(&self) -> usize {
     self.latency_ns * (self.sample_rate as usize) / 1_000_000_000
   }
+
+  pub fn secondary_ip(&self) -> Option<Ipv4Addr> {
+    self.secondary.as_ref().map(|network| network.ip_address)
+  }
+
+  /// Our address in the network in which `remote` is directly reachable. Defaults to the primary network.
+  pub fn local_ip_towards(&self, remote: Ipv4Addr) -> Ipv4Addr {
+    let same_network = |ip: Ipv4Addr, mask: Ipv4Addr| {
+      (ip.to_bits() & mask.to_bits()) == (remote.to_bits() & mask.to_bits())
+    };
+    match &self.secondary {
+      Some(secondary)
+        if same_network(secondary.ip_address, secondary.netmask)
+          && !same_network(self.ip_address, self.netmask) =>
+      {
+        secondary.ip_address
+      }
+      _ => self.ip_address,
+    }
+  }
 }
 
 #[cfg(test)]
@@ -61,6 +93,7 @@ mod tests {
       gateway: Ipv4Addr::UNSPECIFIED,
       mac_address: MacAddr::zero(),
       link_speed: 0,
+      secondary: None,
       board_name: String::new(),
       manufacturer: String::new(),
       model_name: String::new(),
@@ -81,6 +114,27 @@ mod tests {
       flows_control_port: 0,
       info_request_port: 0,
     }
+  }
+
+  #[test]
+  fn local_ip_is_chosen_by_network() {
+    let mut device = dummy_device_info(0, 0);
+    device.ip_address = Ipv4Addr::new(192, 0, 2, 10);
+    device.netmask = Ipv4Addr::new(255, 255, 255, 0);
+    let in_secondary = Ipv4Addr::new(198, 51, 100, 20);
+    assert_eq!(device.local_ip_towards(in_secondary), device.ip_address);
+
+    let secondary_ip = Ipv4Addr::new(198, 51, 100, 10);
+    device.secondary = Some(NetworkInterface {
+      ip_address: secondary_ip,
+      netmask: device.netmask,
+      gateway: Ipv4Addr::UNSPECIFIED,
+      mac_address: MacAddr::zero(),
+      link_speed: 0,
+    });
+    assert_eq!(device.local_ip_towards(in_secondary), secondary_ip);
+    assert_eq!(device.local_ip_towards(Ipv4Addr::new(192, 0, 2, 20)), device.ip_address);
+    assert_eq!(device.local_ip_towards(Ipv4Addr::new(203, 0, 113, 20)), device.ip_address);
   }
 
   #[test]

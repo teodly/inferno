@@ -4,7 +4,10 @@ use crate::common::*;
 use crate::media_clock::MediaClock;
 use crate::net_utils::UdpSocketWrapper;
 use crate::protocol::mcast::{make_packet, MulticastMessage};
-use crate::{byte_utils::write_str_to_buffer, device_info::DeviceInfo};
+use crate::{
+  byte_utils::write_str_to_buffer,
+  device_info::{DeviceInfo, NetworkInterface},
+};
 use bytebuffer::ByteBuffer;
 use std::sync::atomic::Ordering;
 use std::sync::RwLock;
@@ -97,7 +100,7 @@ impl<'s> Multicaster<'s> {
       content,
     );
     self.seqnum = self.seqnum.wrapping_add(1);
-    self.server.send(&dst, pkt).await;
+    self.server.send_to_all_networks(&dst, pkt).await;
   }
 
   async fn send_board_info(&mut self) {
@@ -352,18 +355,27 @@ impl<'s> Multicaster<'s> {
   async fn send_network_info(&mut self) {
     let mut bytes = ByteBuffer::new();
     bytes.set_endian(bytebuffer::Endian::BigEndian);
-    bytes.write_bytes(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
-    bytes.write_u16(self.self_info.link_speed);
-    bytes.write_u16(1);
-    bytes.write_bytes(&self.self_info.mac_address.octets());
-    bytes.write_bytes(&self.self_info.ip_address.octets());
-    bytes.write_bytes(&self.self_info.netmask.octets());
-    bytes.write_bytes(&self.self_info.gateway.octets());
-    bytes.write_bytes(&self.self_info.gateway.octets()); // DNS? doesn't really matter.
-    bytes.write_bytes(&[
-      0x00, 0x18, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
+    let primary = NetworkInterface {
+      ip_address: self.self_info.ip_address,
+      netmask: self.self_info.netmask,
+      gateway: self.self_info.gateway,
+      mac_address: self.self_info.mac_address,
+      link_speed: self.self_info.link_speed,
+    };
+    if let Some(secondary) = &self.self_info.secondary {
+      bytes.write_u16(2); // number of interfaces
+      bytes.write_u16(1);
+      write_network_interface(&mut bytes, &primary);
+      write_network_interface(&mut bytes, secondary);
+      bytes.write_bytes(&[0x00, 0x18, 0x00, 0x4c, 0x00, 0x03 /* 3 = redundant */]);
+      bytes.write_bytes(&[0; 50]);
+    } else {
+      bytes.write_u16(1); // number of interfaces
+      bytes.write_u16(0);
+      write_network_interface(&mut bytes, &primary);
+      bytes.write_bytes(&[0x00, 0x18, 0x00, 0x30]);
+      bytes.write_bytes(&[0; 28]);
+    }
 
     self
       .send(
@@ -376,6 +388,17 @@ impl<'s> Multicaster<'s> {
   }
 }
 
+fn write_network_interface(bytes: &mut ByteBuffer, network: &NetworkInterface) {
+  bytes.write_u16(0);
+  bytes.write_u16(network.link_speed);
+  bytes.write_u16(1);
+  bytes.write_bytes(&network.mac_address.octets());
+  bytes.write_bytes(&network.ip_address.octets());
+  bytes.write_bytes(&network.netmask.octets());
+  bytes.write_bytes(&network.gateway.octets());
+  bytes.write_bytes(&network.gateway.octets()); // DNS? doesn't really matter.
+}
+
 pub async fn run_server(
   self_info: Arc<DeviceInfo>,
   mut rx: mpsc::Receiver<MulticastMessage>,
@@ -384,8 +407,13 @@ pub async fn run_server(
   get_peaks: PeaksCallback,
   shutdown: BroadcastReceiver<()>,
 ) {
-  let server =
-    UdpSocketWrapper::new(Some(self_info.ip_address), self_info.info_request_port, shutdown).await;
+  let server = UdpSocketWrapper::new(
+    Some(self_info.ip_address),
+    self_info.secondary_ip(),
+    self_info.info_request_port,
+    shutdown,
+  )
+  .await;
   let mut recv_buff = crate::net_utils::ReceiveBuffer::new();
   let mut mcaster = Multicaster::new(self_info.as_ref(), server, clock, get_peaks);
   mcaster.send_board_info().await;

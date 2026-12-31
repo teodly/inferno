@@ -98,7 +98,7 @@ impl Connection {
     content: &[u8],
   ) {
     let pkt = make_packet(&mut self.send_buff, start_code, seqnum, opcode1, opcode2, content);
-    self.server.send(&dst, pkt).await;
+    self.server.respond(&dst, pkt).await;
   }
   pub async fn respond(&mut self, payload: &[u8]) {
     self.respond_with_code(1, payload).await;

@@ -36,6 +36,7 @@ bytemuck = "1.17.1"
 usrvclock = { path = "../usrvclock-rs" }
 arrayvec = "0.7.6"
 netdev = "0.32.0"
+socket2 = { version = "0.4", features = ["all"] }
 binary_serde = { version = "1.0.24", features = ["std"] }
 env_logger = "0.11.8"
 

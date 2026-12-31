@@ -16,8 +16,15 @@ use crate::{
   utils::LogAndForget,
 };
 
+/// Announces our services in a single network
+struct NetworkResponder {
+  ip_address: Ipv4Addr,
+  is_secondary: bool,
+  handle: BroadcasterHandle,
+}
+
 pub struct DeviceMDNSResponder {
-  handle: RwLock<Option<BroadcasterHandle>>,
+  networks: RwLock<Option<Vec<NetworkResponder>>>,
   self_info: Arc<DeviceInfo>,
   self_origin: Vec<u8>,
   multicasts_by_channel: Arc<RwLock<BTreeMap<usize, PointerToMulticast>>>,
@@ -48,14 +55,36 @@ impl DeviceMDNSResponder {
     self_info: Arc<DeviceInfo>,
     multicasts_by_channel: Arc<RwLock<BTreeMap<usize, PointerToMulticast>>>,
   ) -> Self {
+    let mut networks = vec![NetworkResponder {
+      ip_address: self_info.ip_address,
+      is_secondary: false,
+      handle: Self::start_in_network(&self_info, self_info.ip_address),
+    }];
+    if let Some(ip_address) = self_info.secondary_ip() {
+      networks.push(NetworkResponder {
+        ip_address,
+        is_secondary: true,
+        handle: Self::start_in_network(&self_info, ip_address),
+      });
+    }
+
+    Self {
+      networks: RwLock::new(Some(networks)),
+      self_origin: self_origin_from_self_info(&self_info),
+      self_info,
+      multicasts_by_channel,
+    }
+  }
+
+  fn start_in_network(self_info: &DeviceInfo, ip_address: Ipv4Addr) -> BroadcasterHandle {
     let hostname = Name::from_labels([self_info.friendly_hostname.as_bytes()]).unwrap();
     let bb = BroadcasterBuilder::new()
       .loopback()
-      .interface_v4(TargetInterface::Specific(self_info.ip_address))
+      .interface_v4(TargetInterface::Specific(ip_address))
       .add_service(
         ServiceBuilder::new(service_type("_netaudio-arc"), hostname.clone(), self_info.arc_port)
           .unwrap()
-          .add_ip_address(IpAddr::V4(self_info.ip_address))
+          .add_ip_address(IpAddr::V4(ip_address))
           .add_txt_truncated("arcp_vers=2.7.41")
           .add_txt_truncated("arcp_min=0.2.4")
           .add_txt_truncated("router_vers=4.0.2")
@@ -69,7 +98,7 @@ impl DeviceMDNSResponder {
       .add_service(
         ServiceBuilder::new(service_type("_netaudio-cmc"), hostname, self_info.cmc_port)
           .unwrap()
-          .add_ip_address(IpAddr::V4(self_info.ip_address))
+          .add_ip_address(IpAddr::V4(ip_address))
           .add_txt_truncated(kv("id", &hex::encode(self_info.factory_device_id)))
           .add_txt_truncated(kv("process", self_info.process_id))
           .add_txt_truncated("cmcp_vers=1.2.0")
@@ -84,14 +113,7 @@ impl DeviceMDNSResponder {
           .unwrap(),
       );
 
-    let handle = bb.build(IpVersion::V4).unwrap().run_in_background();
-
-    Self {
-      handle: RwLock::new(Some(handle)),
-      self_origin: self_origin_from_self_info(&self_info),
-      self_info,
-      multicasts_by_channel,
-    }
+    bb.build(IpVersion::V4).unwrap().run_in_background()
   }
 
   pub fn add_tx_channel(&self, index: usize) {
@@ -102,12 +124,12 @@ impl DeviceMDNSResponder {
       .unwrap()
       .get(&index)
       .map(|p| format!("b.{}={}", p.bundle_id, p.channel_in_bundle + 1));
-    let service = |ch_name: &str, default: bool| {
+    let service = |network: &NetworkResponder, ch_name: &str, default: bool| {
       let name =
         Name::from_labels([format!("{}@{}", ch_name, self_info.friendly_hostname).as_bytes()]).unwrap();
       let mut b = ServiceBuilder::new(service_type("_netaudio-chan"), name, self_info.flows_control_port)
         .unwrap()
-        .add_ip_address(IpAddr::V4(self_info.ip_address))
+        .add_ip_address(IpAddr::V4(network.ip_address))
         .add_txt_truncated("txtvers=2")
         .add_txt_truncated("dbcp1=0x1102")
         .add_txt_truncated("dbcp=0x1004")
@@ -119,23 +141,29 @@ impl DeviceMDNSResponder {
         .add_txt_truncated(kv("latency_ns", self_info.latency_ns /* FIXME should be tx latency */))
         .add_txt_truncated(format!("fpp={},{}", FPP_MAX_ADVERTISED, FPP_MIN))
         .add_txt_truncated(kv("nchan", MAX_CHANNELS_IN_FLOW.min(self_info.tx_channels.len() as u16)));
+      if self_info.secondary.is_some() {
+        // tells receivers that they can request a flow with destinations in both networks
+        b = b.add_txt_truncated("nred=1");
+      }
       if default {
         b = b.add_txt_truncated("default");
       }
-      if let Some(s) = &bundle {
+      // multicast flows are transmitted only in the primary network
+      if let Some(s) = bundle.as_ref().filter(|_| !network.is_secondary) {
         b = b.add_txt_truncated(s.clone());
       }
       b.build().unwrap()
     };
     let txch = &self_info.tx_channels[index];
-    let handle = self.handle.read().unwrap();
-    match handle.as_ref() {
-      Some(handle) => {
-        handle.add_service(service(&txch.factory_name, true)).log_and_forget();
-        let friendly_name_locked = txch.friendly_name.read();
-        let friendly_name = friendly_name_locked.unwrap();
-        if txch.factory_name != *friendly_name {
-          handle.add_service(service(&friendly_name, false)).log_and_forget();
+    let networks = self.networks.read().unwrap();
+    match networks.as_ref() {
+      Some(networks) => {
+        let friendly_name = txch.friendly_name.read().unwrap();
+        for network in networks {
+          network.handle.add_service(service(network, &txch.factory_name, true)).log_and_forget();
+          if txch.factory_name != *friendly_name {
+            network.handle.add_service(service(network, &friendly_name, false)).log_and_forget();
+          }
         }
       }
       None => {
@@ -149,9 +177,14 @@ impl DeviceMDNSResponder {
     let remove = |ch_name: &str| {
       let name =
         Name::from_labels([format!("{}@{}", ch_name, self_info.friendly_hostname).as_bytes()]).unwrap();
-      match self.handle.read().unwrap().as_ref() {
-        Some(handle) => {
-          handle.remove_named_service(service_type("_netaudio-chan"), name).log_and_forget();
+      match self.networks.read().unwrap().as_ref() {
+        Some(networks) => {
+          for network in networks {
+            network
+              .handle
+              .remove_named_service(service_type("_netaudio-chan"), name.clone())
+              .log_and_forget();
+          }
         }
         None => {
           log::error!("BUG: trying to remove channel using BroadcasterHandle after it was shut down");
@@ -178,7 +211,7 @@ impl DeviceMDNSResponder {
     let self_info = &*self.self_info;
     let name =
       Name::from_labels([format!("{}@{}", bundle_id, self_info.friendly_hostname).as_bytes()]).unwrap();
-    let handle = self.handle.read().unwrap();
+    let networks = self.networks.read().unwrap();
     let service = ServiceBuilder::new(service_type("_netaudio-bund"), name, self_info.flows_control_port)
       .unwrap()
       .add_ip_address(IpAddr::V4(self_info.ip_address))
@@ -194,9 +227,9 @@ impl DeviceMDNSResponder {
       .build()
       .unwrap();
 
-    match handle.as_ref() {
-      Some(handle) => {
-        handle.add_service(service).log_and_forget();
+    match networks.as_ref() {
+      Some(networks) => {
+        networks[0].handle.add_service(service).log_and_forget();
       }
       None => {
         log::error!("BUG: trying to add multicast bundle using BroadcasterHandle after it was shut down");
@@ -208,10 +241,10 @@ impl DeviceMDNSResponder {
     let self_info = &*self.self_info;
     let name =
       Name::from_labels([format!("{}@{}", bundle_id, self_info.friendly_hostname).as_bytes()]).unwrap();
-    let handle = self.handle.read().unwrap();
-    match handle.as_ref() {
-      Some(handle) => {
-        handle.remove_named_service(service_type("_netaudio-bund"), name).log_and_forget();
+    let networks = self.networks.read().unwrap();
+    match networks.as_ref() {
+      Some(networks) => {
+        networks[0].handle.remove_named_service(service_type("_netaudio-bund"), name).log_and_forget();
       }
       None => {
         log::error!(
@@ -230,10 +263,10 @@ impl DeviceMDNSResponder {
         Name::from_labels(["_inferno-response-origin", "local"]).unwrap(),
         self.self_origin.clone(),
       );
-    let handle = self.handle.read().unwrap();
-    match handle.as_ref() {
-      Some(handle) => {
-        handle.add_service(b.build().unwrap()).log_and_forget();
+    let networks = self.networks.read().unwrap();
+    match networks.as_ref() {
+      Some(networks) => {
+        networks[0].handle.add_service(b.build().unwrap()).log_and_forget();
       }
       None => {
         log::error!("BUG: trying to reserve multicast IP using BroadcasterHandle after it was shut down");
@@ -241,10 +274,13 @@ impl DeviceMDNSResponder {
     }
   }
   pub fn remove_multicast_ip(&self, addr: Ipv4Addr) {
-    let handle = self.handle.read().unwrap();
-    match handle.as_ref() {
-      Some(handle) => {
-        handle.remove_named_service(in_addr_type(), multicast_ip_to_name(addr)).log_and_forget();
+    let networks = self.networks.read().unwrap();
+    match networks.as_ref() {
+      Some(networks) => {
+        networks[0]
+          .handle
+          .remove_named_service(in_addr_type(), multicast_ip_to_name(addr))
+          .log_and_forget();
       }
       None => {
         log::error!(
@@ -255,13 +291,8 @@ impl DeviceMDNSResponder {
   }
 
   pub fn shutdown_and_join(&self) {
-    self
-      .handle
-      .write()
-      .unwrap()
-      .take()
-      .expect("shutting down more than once")
-      .shutdown()
-      .log_and_forget();
+    for network in self.networks.write().unwrap().take().expect("shutting down more than once") {
+      network.handle.shutdown().log_and_forget();
+    }
   }
 }

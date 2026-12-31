@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use inferno_aoip::device_info::NetworkInterface;
 use inferno_aoip::device_server::{
   AtomicSample, DeviceServer, ExternalBufferParameters, MediaClock, Sample, Settings, TransferNotifier,
 };
@@ -115,17 +116,42 @@ fn find_samples_offset(a: &[AtomicSample], b: &[Sample]) -> Option<usize> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_loopback_trx() {
+  loopback_trx("test", 9000, None).await;
+}
+
+/// Same as above, but each packet is sent to 2 addresses of the receiver
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_redundant_loopback_trx() {
+  let secondary = NetworkInterface {
+    ip_address: Ipv4Addr::new(127, 0, 0, 2),
+    netmask: Ipv4Addr::new(255, 0, 0, 0),
+    gateway: Ipv4Addr::UNSPECIFIED,
+    mac_address: Default::default(),
+    link_speed: 1000,
+  };
+  loopback_trx("test_redundant", 9200, Some(secondary)).await;
+}
+
+/// Tests can't run at the same time because the amount of transferred audio is time-dependent
+static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn loopback_trx(name: &str, first_port: u16, secondary: Option<NetworkInterface>) {
+  let _running = RUNNING.lock().await;
   let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
 
-  let clock_path = "/tmp/inferno-test-usrvclock";
+  let clock_path = &format!("/tmp/inferno-{name}-usrvclock");
   let _ = std::fs::remove_file(clock_path);
 
   let clock_running = Arc::new(AtomicBool::new(true));
   let clock_thread = start_clock_server(clock_path, clock_running.clone());
   tokio::time::sleep(Duration::from_millis(300)).await;
 
-  let tx_settings = make_settings("test_tx", 1, 9000, 0, 2, clock_path);
-  let rx_settings = make_settings("test_rx", 2, 9100, 2, 0, clock_path);
+  let mut tx_settings =
+    make_settings(&format!("{name}_tx"), first_port + 1, first_port, 0, 2, clock_path);
+  let mut rx_settings =
+    make_settings(&format!("{name}_rx"), first_port + 2, first_port + 100, 2, 0, clock_path);
+  tx_settings.self_info.secondary = secondary.clone();
+  rx_settings.self_info.secondary = secondary;
 
   let mut tx_server = DeviceServer::start(tx_settings).await;
   let mut rx_server = DeviceServer::start(rx_settings).await;

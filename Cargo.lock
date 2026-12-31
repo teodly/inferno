@@ -919,6 +919,7 @@ dependencies = [
  "rand",
  "searchfire",
  "serde",
+ "socket2 0.4.10",
  "thiserror",
  "thread-priority",
  "tokio",
