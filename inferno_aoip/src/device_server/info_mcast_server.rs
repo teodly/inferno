@@ -205,10 +205,10 @@ impl<'s> Multicaster<'s> {
           total_len += 1;
         }
         let end_pos = bytes.get_wpos() + total_len;
-        bytes.write_u16((24 + total_peaks).try_into().unwrap());
+        bytes.write_u16(total_len.try_into().unwrap()); // includes padding
         bytes.write_u16(0x8002);
         bytes.write_u16(4);
-        bytes.write_u16((12 + total_peaks).try_into().unwrap());
+        bytes.write_u16((total_len - 12).try_into().unwrap());
         bytes.write_u16(ctr);
         bytes.write_u16(0);
         bytes.write_u16(tx_peaks.len().try_into().unwrap());
