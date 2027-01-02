@@ -319,9 +319,8 @@ pub async fn run_server(
               .lock()
               .await
               .as_ref()
-              .map(|tx| tx.get_flows_info())
-              .unwrap_or(&vec![])
-              .iter()
+              .into_iter()
+              .flat_map(|tx| tx.reported_flows())
               .enumerate(),
             |(flow_index, flow_opt), bytes| -> Option<u16> {
               flow_opt.as_ref().map(|flow_info| -> u16 {
