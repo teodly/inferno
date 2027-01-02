@@ -727,3 +727,77 @@ impl FlowsTransmitter {
     &self.flows_info
   }
 }
+
+// An expired unicast slot remains available for reactivation until the next allocation.
+impl FlowsTransmitter {
+  /// Keep a hole for every inactive slot. ARC paginates by original flow ID.
+  pub(super) fn reported_flows(&self) -> impl Iterator<Item = Option<&FlowInfo>> {
+    reported_slots(&self.flows_info, &self.flows)
+  }
+}
+
+fn reported_slots<'a>(
+  info: &'a [Option<FlowInfo>],
+  flows: &'a BTreeMap<u32, FlowData>,
+) -> impl Iterator<Item = Option<&'a FlowInfo>> {
+  info.iter().enumerate().map(move |(index, slot)| {
+    slot.as_ref().filter(|row| {
+      // A multicast reservation also starts with expired=true during
+      // collision detection. Keep it visible throughout its lifetime.
+      row.is_multicast() || flows.get(&(index as u32)).is_some_and(|f| !f.expired.load(Ordering::Acquire))
+    })
+  })
+}
+
+#[cfg(test)]
+mod reported_flows_tests {
+  use super::{reported_slots, BTreeMap, FlowData, FlowInfo, Ordering};
+  use std::sync::{atomic::AtomicBool, Arc};
+
+  fn row(receiver: Option<&str>) -> FlowInfo {
+    FlowInfo {
+      rx_hostname: receiver.map(str::to_owned),
+      rx_flow_name: receiver.map(|_| "1".into()),
+      dst_addr: if receiver.is_some() { [192, 0, 2, 1] } else { [239, 0, 0, 1] }.into(),
+      dst_port: 14371,
+      local_channel_indices: vec![Some(0), Some(1)],
+    }
+  }
+
+  fn flow(expired: bool) -> FlowData {
+    FlowData {
+      cookie: 1,
+      remote: ([192, 0, 2, 1], 14371).into(),
+      expired: Arc::new(AtomicBool::new(expired)),
+    }
+  }
+
+  #[test]
+  fn lost_receiver_disappears_without_another_request_and_can_return() {
+    let info = [Some(row(Some("a"))), None, Some(row(Some("b")))];
+    let flows = BTreeMap::from([(0, flow(false)), (2, flow(false))]);
+    let peers = || {
+      reported_slots(&info, &flows)
+        .enumerate()
+        .filter_map(|(i, slot)| Some((i + 1, slot?.rx_hostname.as_deref()?)))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(peers(), [(1, "a"), (3, "b")]);
+    flows[&0].expired.store(true, Ordering::Release);
+    assert_eq!(peers(), [(3, "b")]);
+    flows[&2].expired.store(true, Ordering::Release);
+    assert!(peers().is_empty());
+    flows[&0].expired.store(false, Ordering::Release);
+    assert_eq!(peers(), [(1, "a")]);
+  }
+
+  #[test]
+  fn keep_multicast_reservations_but_hide_orphaned_unicast_metadata() {
+    let info = [Some(row(None)), Some(row(Some("orphan"))), None];
+    let flows = BTreeMap::from([(0, flow(true))]);
+    let visible = || reported_slots(&info, &flows).map(|s| s.is_some()).collect::<Vec<_>>();
+    assert_eq!(visible(), [true, false, false]);
+    flows[&0].expired.store(false, Ordering::Release);
+    assert_eq!(visible(), [true, false, false]);
+  }
+}
